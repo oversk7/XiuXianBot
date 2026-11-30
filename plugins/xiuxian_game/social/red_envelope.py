@@ -208,7 +208,7 @@ _GRAB_FAILURES = {
 async def _grab_from_redis(plan: GrabPlan) -> str:
     try:
         result = await get_red_envelope_store().grab(
-            plan.envelope_id, plan.player_id, plan.nickname, plan.factor
+            plan.envelope_id, plan.player_id, plan.nickname, plan.random_value
         )
     except RedisUnavailable:
         # 超时不代表脚本没执行；再抢一次是安全的，抢过的会直接返回结果

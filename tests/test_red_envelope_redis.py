@@ -1,17 +1,21 @@
 """红包：Lua 脚本的原子性与入账消息（需要 GUIX_REDIS_TEST_URL）。"""
 
 import asyncio
+import random
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
 from plugins.xiuxian_game.social.red_envelope_store import (
-    FACTOR_SCALE,
+    RANDOM_SCALE,
     GrabStatus,
     RedEnvelopeStore,
 )
 from tests.redis_helpers import redis_backend_factory  # noqa: F401
+
+# r = 0.5：份额约等于剩余均值
+HALF = RANDOM_SCALE // 2
 
 
 def _envelope(envelope_id=1, gold=10_000, count=5, sender="sender", minutes=10):
@@ -41,7 +45,7 @@ async def test_concurrent_grabs_never_exceed_shares_or_amount(store):
     await store.init_envelope(envelope)
 
     async def grab(index):
-        return await store.grab(envelope.id, f"p{index}", f"玩家{index}", FACTOR_SCALE)
+        return await store.grab(envelope.id, f"p{index}", f"玩家{index}", HALF)
 
     results = await asyncio.gather(*(grab(i) for i in range(600)))
 
@@ -63,7 +67,7 @@ async def test_same_player_concurrent_grabs_succeed_once(store):
     await store.init_envelope(envelope)
 
     results = await asyncio.gather(
-        *(store.grab(envelope.id, "same", "同一人", FACTOR_SCALE) for _ in range(20))
+        *(store.grab(envelope.id, "same", "同一人", HALF) for _ in range(20))
     )
 
     ok = [r for r in results if r.status == GrabStatus.OK]
@@ -81,7 +85,7 @@ async def test_single_share_goes_to_exactly_one_of_many(store):
     await store.init_envelope(envelope)
 
     results = await asyncio.gather(
-        *(store.grab(envelope.id, f"p{i}", "", FACTOR_SCALE) for i in range(3))
+        *(store.grab(envelope.id, f"p{i}", "", HALF) for i in range(3))
     )
 
     assert sorted(r.status for r in results) == [GrabStatus.CLOSED, GrabStatus.CLOSED, GrabStatus.OK]
@@ -94,15 +98,15 @@ async def test_sender_expired_and_missing_envelopes_are_rejected(store):
     await store.init_envelope(own)
     await store.init_envelope(expired)
 
-    assert (await store.grab(1, "sender", "", FACTOR_SCALE)).status == GrabStatus.OWN_ENVELOPE
-    assert (await store.grab(2, "p", "", FACTOR_SCALE)).status == GrabStatus.EXPIRED
-    assert (await store.grab(3, "p", "", FACTOR_SCALE)).status == GrabStatus.MISSING
+    assert (await store.grab(1, "sender", "", HALF)).status == GrabStatus.OWN_ENVELOPE
+    assert (await store.grab(2, "p", "", HALF)).status == GrabStatus.EXPIRED
+    assert (await store.grab(3, "p", "", HALF)).status == GrabStatus.MISSING
 
 
 async def test_init_does_not_overwrite_existing_state(store):
     envelope = _envelope(gold=100, count=2)
     await store.init_envelope(envelope)
-    await store.grab(envelope.id, "p1", "", FACTOR_SCALE)
+    await store.grab(envelope.id, "p1", "", HALF)
 
     await store.init_envelope(envelope)
 
@@ -113,7 +117,7 @@ async def test_init_does_not_overwrite_existing_state(store):
 async def test_close_returns_exact_refund_and_blocks_later_grabs(store):
     envelope = _envelope(gold=10_000, count=5)
     await store.init_envelope(envelope)
-    first = await store.grab(envelope.id, "p1", "", FACTOR_SCALE)
+    first = await store.grab(envelope.id, "p1", "", HALF)
 
     closed = await store.close(envelope.id)
     again = await store.close(envelope.id)
@@ -122,7 +126,7 @@ async def test_close_returns_exact_refund_and_blocks_later_grabs(store):
     assert closed.remaining_gold == 10_000 - first.amount
     assert closed.remaining_count == 4
     assert again == closed
-    assert (await store.grab(envelope.id, "p2", "", FACTOR_SCALE)).status == GrabStatus.CLOSED
+    assert (await store.grab(envelope.id, "p2", "", HALF)).status == GrabStatus.CLOSED
     assert (await store.close(999)).found is False
 
 
@@ -130,7 +134,7 @@ async def test_close_racing_grabs_conserves_gold(store):
     envelope = _envelope(gold=50_000, count=100)
     await store.init_envelope(envelope)
 
-    grab_tasks = [store.grab(envelope.id, f"p{i}", "", FACTOR_SCALE) for i in range(100)]
+    grab_tasks = [store.grab(envelope.id, f"p{i}", "", HALF) for i in range(100)]
     results = await asyncio.gather(*grab_tasks[:50], store.close(envelope.id), *grab_tasks[50:])
     closed = results[50]
     grabs = [r for r in results[:50] + results[51:] if r.status == GrabStatus.OK]
@@ -146,7 +150,7 @@ async def test_large_amounts_stay_exact(store):
     envelope = _envelope(gold=gold, count=3)
     await store.init_envelope(envelope)
 
-    results = [await store.grab(envelope.id, f"p{i}", "", 2 * FACTOR_SCALE) for i in range(3)]
+    results = [await store.grab(envelope.id, f"p{i}", "", RANDOM_SCALE - 1) for i in range(3)]
 
     assert all(r.status == GrabStatus.OK for r in results)
     assert sum(r.amount for r in results) == gold
@@ -157,7 +161,7 @@ async def test_large_amounts_stay_exact(store):
 async def test_unacked_messages_are_redelivered_until_acked(store):
     envelope = _envelope(gold=100, count=2)
     await store.init_envelope(envelope)
-    await store.grab(envelope.id, "p1", "", FACTOR_SCALE)
+    await store.grab(envelope.id, "p1", "", HALF)
 
     first = await store.read_new(10)
     assert len(first) == 1
@@ -171,3 +175,64 @@ async def test_unacked_messages_are_redelivered_until_acked(store):
     await store.ack([first[0].message_id])
     assert await store.read_pending(10) == []
     assert await store.fetch(first[0].message_id) is None
+
+
+# ==================== 二倍均值法 ====================
+
+async def _grab_all(store, envelope_id, gold, count, draw):
+    """依次抢完一个红包，校验每一份的上下限，返回各份金额。"""
+    amounts = []
+    remain_gold, remain_count = gold, count
+    for i in range(count):
+        result = await store.grab(envelope_id, f"p{i}", "", draw())
+        assert result.status == GrabStatus.OK
+        assert result.amount >= 1
+        if remain_count > 1:
+            # 非最后一份严格小于当时剩余均值的两倍
+            assert result.amount * remain_count < 2 * remain_gold
+        else:
+            assert result.amount == remain_gold
+        remain_gold -= result.amount
+        remain_count -= 1
+        assert (result.remaining_gold, result.remaining_count) == (remain_gold, remain_count)
+        amounts.append(result.amount)
+    return amounts
+
+
+@pytest.mark.parametrize("gold,count", [
+    (1, 1), (5, 5), (6, 5), (7, 2), (100, 3), (101, 100),
+    (10_000, 7), (1_000_000, 500), (10**15, 3), (10**15, 50),
+])
+@pytest.mark.parametrize("mode", ["random", "low", "high"])
+async def test_double_average_conserves_total_and_respects_bounds(store, gold, count, mode):
+    rng = random.Random(f"{gold}-{count}-{mode}")
+    draw = {
+        "random": lambda: rng.randrange(RANDOM_SCALE),
+        "low": lambda: 0,
+        "high": lambda: RANDOM_SCALE - 1,
+    }[mode]
+    envelope = _envelope(gold=gold, count=count)
+    await store.init_envelope(envelope)
+
+    amounts = await _grab_all(store, envelope.id, gold, count, draw)
+
+    assert sum(amounts) == gold
+    grabs, finished = await _stream(store)
+    assert sum(m.amount for m in grabs) == gold
+    assert [m.envelope_id for m in finished] == [envelope.id]
+
+
+async def test_double_average_is_fair_by_position(store):
+    gold, count, rounds = 100_000, 5, 3_000
+    rng = random.Random(20261130)
+    totals = [0] * count
+    for envelope_id in range(1, rounds + 1):
+        await store.init_envelope(_envelope(envelope_id=envelope_id, gold=gold, count=count))
+        amounts = await _grab_all(store, envelope_id, gold, count, lambda: rng.randrange(RANDOM_SCALE))
+        totals = [t + a for t, a in zip(totals, amounts)]
+
+    expected = gold / count
+    for position, total in enumerate(totals):
+        mean = total / rounds
+        assert abs(mean - expected) < expected * 0.05, (position, mean)
+

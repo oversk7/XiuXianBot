@@ -8,6 +8,8 @@ Key（均带 RedisBackend 前缀）：
 
 抢红包脚本在一次原子执行里完成：查是否抢过 → 查状态和过期 → 算金额 → 扣减 → 记录领取人
 → 写入账消息。入账消息和扣减在同一个脚本里，不会出现"扣了份额却没有入账消息"。
+份额按二倍均值法计算：非最后一份在 [1, 2 × 剩余均值) 内随机。随机数由 Python 传入
+（生产 Redis 6.0 的脚本内 math.random 种子固定，不能用）。
 份额用双精度计算，因此红包金额上限远小于 2^53（见 MAX_TOTAL_GOLD）。
 """
 
@@ -26,8 +28,8 @@ STREAM_NAME = "red_envelope:settle"
 GROUP_NAME = "settler"
 CONSUMER_NAME = "bot"
 
-# 分配系数以百万分之一为单位传入脚本
-FACTOR_SCALE = 1_000_000
+# 随机数 r ∈ [0, 1) 放大为 [0, RANDOM_SCALE) 的整数传入脚本
+RANDOM_SCALE = 1_000_000
 
 # 关闭后 Redis 状态再保留一天，便于排查和对账
 KEEP_AFTER_EXPIRE = timedelta(days=1)
@@ -46,7 +48,7 @@ return 1
 """
 
 # KEYS[1]=红包 Hash  KEYS[2]=领取 Hash  KEYS[3]=入账 Stream
-# ARGV: 红包ID, 玩家ID, 昵称, 分配系数(百万分之一)
+# ARGV: 红包ID, 玩家ID, 昵称, 随机数(r × RANDOM_SCALE 取整，r ∈ [0, 1))
 _GRAB_SCRIPT = """
 local state = redis.call('HMGET', KEYS[1], 'status', 'expire_ms', 'sender',
                          'remain_gold', 'remain_count', 'keep_ms')
@@ -74,9 +76,13 @@ local amount
 if count <= 1 then
     amount = gold
 else
-    amount = math.floor(gold / count * tonumber(ARGV[4]) / 1000000)
-    -- 至少 1 金币，并给后面每人至少留 1 金币
-    amount = math.max(1, math.min(amount, gold - (count - 1)))
+    -- 二倍均值法：先把随机数还原成 [0, 1)，避免大金额相乘超出双精度整数范围
+    local r = tonumber(ARGV[4]) / 1000000
+    local max = math.floor(gold * 2 / count)
+    amount = math.floor(r * max)
+    amount = math.max(1, amount)
+    -- 给后面每人至少留 1 金币
+    amount = math.min(amount, gold - (count - 1))
 end
 local amount_text = string.format('%.0f', amount)
 
@@ -191,12 +197,13 @@ class RedEnvelopeStore:
         )
 
     async def grab(
-        self, envelope_id: int, player_id: str, nickname: str, factor: int
+        self, envelope_id: int, player_id: str, nickname: str, random_value: int
     ) -> GrabResult:
+        """random_value: [0, RANDOM_SCALE) 的整数，由调用方生成。"""
         reply = await self._backend.command(
             "eval", _GRAB_SCRIPT, 3,
             self._envelope_key(envelope_id), self._grabs_key(envelope_id), self.stream_key,
-            envelope_id, player_id, nickname, factor,
+            envelope_id, player_id, nickname, random_value,
         )
         status = GrabStatus(int(reply[0]))
         if status == GrabStatus.OK:

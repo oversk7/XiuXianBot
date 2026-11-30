@@ -3,34 +3,29 @@
 
 核心功能：
 1. 发红包（含阶梯散财税）
-2. 准备抢红包参数（含隐性天道偏移；资格判断与扣减在 Redis 脚本里完成）
+2. 准备抢红包参数（生成随机数；二倍均值法分配、资格判断与扣减在 Redis 脚本里完成）
 3. 红包记录查询
 
 入账、过期关闭与对账见 red_envelope_settlement。
 """
 
 import asyncio
-import math
 import random
 import time
 from dataclasses import dataclass
 from typing import Optional, Tuple, List, Dict
 from datetime import datetime, timedelta
 from loguru import logger
-from sqlalchemy import func, select
 
 from ..models.red_envelope import RedEnvelope, RedEnvelopeStatus
 from ..models.player import Player
-from .red_envelope_store import FACTOR_SCALE
+from .red_envelope_store import RANDOM_SCALE
 from ..infrastructure.repositories.red_envelope_repository import RedEnvelopeRepository
 from ..infrastructure.repositories.player_repository import PlayerRepository
 
 
 # 发红包冷却记录: {player_id: timestamp}
 _send_cooldowns: Dict[str, float] = {}
-
-# 分区平均金币缓存: {server_id: (value, timestamp)}
-_avg_gold_cache: Dict[int, Tuple[int, float]] = {}
 
 # 同群发红包串行锁。数据库行锁负责跨进程并发，该锁同时覆盖事务提交，
 # 避免单进程内两个“无活跃红包”的事务同时创建红包。
@@ -65,7 +60,7 @@ class GrabPlan:
     envelope_id: int
     player_id: str
     nickname: str
-    factor: int
+    random_value: int  # [0, RANDOM_SCALE)，脚本里还原为 r ∈ [0, 1)
 
 
 class RedEnvelopeService:
@@ -175,19 +170,19 @@ class RedEnvelopeService:
         return True, "红包发送成功", envelope
 
     async def prepare_grab(self, player: Player, group_id: str) -> Optional[GrabPlan]:
-        """查本群活跃红包并算好分配系数；没有红包时返回 None。
+        """查本群活跃红包并生成随机数；没有红包时返回 None。
 
-        这里只做普通读取、不加锁，资格判断和扣减全部在 Redis 脚本里完成。
+        这里只做普通读取、不加锁，分配、资格判断和扣减全部在 Redis 脚本里完成。
+        生产 Redis 6.0 的脚本内 math.random 种子固定，所以随机数在这里生成。
         """
         envelope = await self._envelope_repo.find_active_by_group(group_id, player.server_id)
         if envelope is None:
             return None
-        avg_gold = await self._get_avg_player_gold(player.server_id)
         return GrabPlan(
             envelope_id=envelope.id,
             player_id=player.id,
             nickname=player.nickname or "",
-            factor=self._share_factor(player.gold, avg_gold),
+            random_value=int(random.random() * RANDOM_SCALE),
         )
 
     async def get_recent_records(self, group_id: str, server_id: int) -> List[RedEnvelope]:
@@ -229,48 +224,3 @@ class RedEnvelopeService:
             remaining -= taxable
 
         return tax
-
-    @staticmethod
-    def _luck_multiplier(grabber_gold: int, avg_gold: int) -> float:
-        """隐性天道偏移：60%概率触发，使用对数曲线柔化，返回 1.0~1.25
-
-        单次抢红包看不出规律，但长期统计下穷玩家平均多~10%。
-        """
-        if avg_gold > 0 and random.random() < 0.6:
-            # 对数曲线：财富越多 ratio 越接近1，加成越小
-            wealth_ratio = min(grabber_gold / avg_gold, 2.0)
-            ratio = math.log(1 + wealth_ratio) / math.log(3)  # 0~1 柔化映射
-            ratio = min(ratio, 1.0)
-            return 1.0 + (1.0 - ratio) * 0.25
-        return 1.0
-
-    @staticmethod
-    def _share_factor(grabber_gold: int, avg_gold: int) -> int:
-        """分配系数（百万分之一）：份额 = 剩余均值 × 系数，即双倍均值 + 天道偏移。
-
-        剩余金额只有 Redis 脚本里才知道，所以随机部分在这里算好，脚本只做算术和上下限
-        （至少 1 金币，给后面每人留 1 金币，最后一人拿走全部剩余）。
-        """
-        factor = random.randint(1, 2 * FACTOR_SCALE)
-        return int(factor * RedEnvelopeService._luck_multiplier(grabber_gold, avg_gold))
-
-    async def _get_avg_player_gold(self, server_id: int) -> int:
-        """获取本区平均金币（带30分钟缓存）"""
-        now = time.time()
-        cached_value, cached_time = _avg_gold_cache.get(server_id, (0, 0.0))
-
-        # 30分钟缓存
-        if now - cached_time < 1800 and cached_value > 0:
-            return cached_value
-
-        # 查询本区平均金币
-        stmt = select(func.avg(Player.gold)).where(
-            Player.server_id == server_id,
-            Player.gold > 0
-        )
-        result = await self._envelope_repo._session.execute(stmt)
-        avg_val = result.scalar()
-        avg_gold = int(avg_val) if avg_val else 10000  # 默认1万
-
-        _avg_gold_cache[server_id] = (avg_gold, now)
-        return avg_gold

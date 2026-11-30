@@ -35,13 +35,16 @@ from plugins.xiuxian_game.social.red_envelope_settlement import (
     settle_message,
 )
 from plugins.xiuxian_game.social.red_envelope_store import (
-    FACTOR_SCALE,
+    RANDOM_SCALE,
     GrabStatus,
     RedEnvelopeStore,
     SettleMessage,
 )
 from tests.mysql_helpers import mysql_session_factory  # noqa: F401
 from tests.redis_helpers import redis_backend_factory  # noqa: F401
+
+# r = 0.5：份额约等于剩余均值
+HALF = RANDOM_SCALE // 2
 
 
 @pytest.fixture
@@ -120,7 +123,7 @@ async def test_concurrent_grabs_settle_exactly_once(factory, store):
     await store.init_envelope(envelope)
 
     results = await asyncio.gather(
-        *(store.grab(envelope.id, f"p{i}", f"玩家{i}", FACTOR_SCALE) for i in range(60))
+        *(store.grab(envelope.id, f"p{i}", f"玩家{i}", HALF) for i in range(60))
     )
     won = {f"p{i}": r.amount for i, r in enumerate(results) if r.status == GrabStatus.OK}
     assert len(won) == 50
@@ -141,7 +144,7 @@ async def test_concurrent_grabs_settle_exactly_once(factory, store):
 async def test_redelivered_message_is_not_credited_twice(factory, store):
     envelope = await _seed(factory, grabbers=1)
     await store.init_envelope(envelope)
-    await store.grab(envelope.id, "p0", "玩家0", FACTOR_SCALE)
+    await store.grab(envelope.id, "p0", "玩家0", HALF)
     message = (await store.read_new(10))[0]
 
     await settle_message(message, factory)
@@ -159,8 +162,8 @@ async def test_failing_message_is_retried_then_dead_lettered_and_compensated(
 ):
     envelope = await _seed(factory, grabbers=2, actual=1_000, count=2)
     await store.init_envelope(envelope)
-    await store.grab(envelope.id, "p0", "玩家0", FACTOR_SCALE)
-    lost = await store.grab(envelope.id, "p1", "玩家1", FACTOR_SCALE)
+    await store.grab(envelope.id, "p0", "玩家0", HALF)
+    lost = await store.grab(envelope.id, "p1", "玩家1", HALF)
 
     original = settlement.settle_message
 
@@ -191,7 +194,7 @@ async def test_failing_message_is_retried_then_dead_lettered_and_compensated(
 async def test_close_refunds_redis_remaining_once_even_before_settlement(factory, store):
     envelope = await _seed(factory, grabbers=3, actual=9_000, count=5)
     await store.init_envelope(envelope)
-    grabs = [await store.grab(envelope.id, f"p{i}", "", FACTOR_SCALE) for i in range(3)]
+    grabs = [await store.grab(envelope.id, f"p{i}", "", HALF) for i in range(3)]
     taken = sum(g.amount for g in grabs)
 
     await _expire(factory, envelope.id)
@@ -203,7 +206,7 @@ async def test_close_refunds_redis_remaining_once_even_before_settlement(factory
     closed = await _envelope(factory, envelope.id)
     assert closed.status == RedEnvelopeStatus.EXPIRED.value
     assert closed.refund_gold == 9_000 - taken
-    assert (await store.grab(envelope.id, "p3", "", FACTOR_SCALE)).status == GrabStatus.CLOSED
+    assert (await store.grab(envelope.id, "p3", "", HALF)).status == GrabStatus.CLOSED
 
     # 退款已从数据库剩余里扣掉，剩下的正好是还在路上的领取
     assert closed.remaining_gold == taken
@@ -326,7 +329,7 @@ async def test_historical_envelopes_are_not_reconciled(factory):
 async def test_credit_bumps_version_so_stale_writers_cannot_overwrite(factory, store):
     envelope = await _seed(factory, grabbers=1, actual=500, count=1)
     await store.init_envelope(envelope)
-    await store.grab(envelope.id, "p0", "", FACTOR_SCALE)
+    await store.grab(envelope.id, "p0", "", HALF)
 
     async with factory() as stale:
         player = await stale.get(Player, "p0")
@@ -346,7 +349,7 @@ async def test_prepare_grab_reads_active_envelope_without_locking(factory):
         plan = await service.prepare_grab(player, "g")
         assert plan is not None
         assert plan.envelope_id == envelope.id
-        assert 1 <= plan.factor <= int(2 * FACTOR_SCALE * 1.25)
+        assert 0 <= plan.random_value < RANDOM_SCALE
         assert await service.prepare_grab(player, "other-group") is None
 
 
